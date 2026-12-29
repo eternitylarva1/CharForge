@@ -71,7 +71,7 @@ public static class ForgePlanner
     /// <summary>一次计算的牌池：可拆普通牌（按类型合并）+ 已有字形卡（按字符合并）。</summary>
     private sealed class PoolSnapshot
     {
-        public readonly Dictionary<char, List<CardModel>> GlyphCards = new();  // 字 -> 实例列表
+        public readonly Dictionary<char, List<CardModel>> GlyphCards = new();  // 字 -> 实例列表（含 '+'）
         public readonly Dictionary<char, int> GlyphAvail = new();
         public readonly List<Type> Types = new();
         public int PlusAvail;
@@ -95,8 +95,12 @@ public static class ForgePlanner
                     var glyph = title;
                     if (Lexicon.CountPlus(glyph) > 0)
                     {
+                        // 加号字形卡与普通字形卡走同一套统计：GlyphCards/GlyphAvail 都记 '+'
+                        if (!snap.GlyphCards.TryGetValue('+', out var plist)) snap.GlyphCards['+'] = plist = new List<CardModel>();
+                        plist.Add(c);
+                        snap.GlyphAvail['+'] = plist.Count;
                         snap.PlusAvail++;
-                        var pkey = "P:+";
+                        var pkey = "S:+";
                         if (!byKey.TryGetValue(pkey, out var pt))
                         {
                             pt = new Type { Key = pkey, IsScratch = true, Title = "+", Plus = 1, GlyphCount = 0 };
@@ -149,14 +153,26 @@ public static class ForgePlanner
                 snap.PlusAvail += t.Plus * t.Instances.Count;
             }
 
-            // 签名：已存在字形卡（按字数量）+ 可拆普通牌（标题+强化）
+            // 签名：按实例身份（含牌名/强化/牌堆）+ 锁定状态 + 字形卡的字；同名同强化的多张牌也能区分。
             var sb = new System.Text.StringBuilder();
+            var ids = new List<string>();
+            foreach (var c in cards)
+            {
+                if (c == null) continue;
+                if (ReferenceEquals(c, exclude)) continue;
+                var id = ForgeOps.CardIdentity(c);
+                if (locked != null && locked.Contains(c)) id += "|LOCK";
+                ids.Add(id);
+            }
+            ids.Sort(StringComparer.Ordinal);
+            sb.Append("M:").Append(string.Join(";", ids));
             var gks = snap.GlyphAvail.Keys.ToList();
             gks.Sort();
+            sb.Append("|G:");
             foreach (var ch in gks) sb.Append(ch).Append(snap.GlyphAvail[ch]).Append(';');
-            sb.Append("+").Append(snap.PlusAvail).Append(";|");
             var nts = snap.Types.Select(t => t.Key + "x" + t.Instances.Count).ToList();
             nts.Sort(StringComparer.Ordinal);
+            sb.Append("|T:");
             foreach (var s in nts) sb.Append(s).Append(';');
             snap.Signature = sb.ToString();
             return snap;
@@ -256,14 +272,22 @@ public static class ForgePlanner
     private static List<LexEntry> PickTargets(PoolSnapshot snap, string? filter)
     {
         var all = new List<LexEntry>();
-        int totalChars = snap.GlyphCards.Values.Sum(l => l.Count);
+        int totalChars = snap.Types.SelectMany(t => t.Glyphs.Keys).Distinct().Count();
+        // 总字数 = 普通牌汉字 + 已有字形卡（含 '+' 以外的字）
+        totalChars = 0;
         foreach (var t in snap.Types) totalChars += t.GlyphCount * t.Instances.Count;
+        foreach (var kv in snap.GlyphCards)
+        {
+            if (kv.Key == '+') continue;
+            totalChars += kv.Value.Count;
+        }
         if (totalChars == 0) return all;
 
         // 用「单字倒排」做主索引：任取材料里出现的一个字，取它命中的目标
         var candidates = new HashSet<LexEntry>();
         foreach (var ch in snap.GlyphCards.Keys)
-            foreach (var e in Lexicon.WithGlyph(ch)) if (e.Length <= totalChars) candidates.Add(e);
+            if (ch != '+')
+                foreach (var e in Lexicon.WithGlyph(ch)) if (e.Length <= totalChars) candidates.Add(e);
         foreach (var t in snap.Types)
             foreach (var ch in t.Glyphs.Keys)
                 foreach (var e in Lexicon.WithGlyph(ch)) if (e.Length <= totalChars) candidates.Add(e);
@@ -271,27 +295,14 @@ public static class ForgePlanner
         var f = (filter ?? "").Trim();
         if (f.Length > 0)
         {
-            var fg = Lexicon.GlyphsOf(f);
-            if (fg.Count >= 2)
+            // 搜索「牌名包含」：在全部牌池里按子串过滤（单字、多字、中间匹配都能命中），不再限定首字。
+            var hit = new HashSet<LexEntry>();
+            foreach (var e in Lexicon.Entries)
             {
-                var byFirst = Lexicon.WithFirst(fg[0]);
-                // 候选里同时含首字与第二字的才算
-                var hit = new HashSet<LexEntry>();
-                foreach (var e in byFirst)
-                {
-                    if (e.Length > totalChars) continue;
-                    if (e.Title.Contains(f, StringComparison.Ordinal) || (e.First == fg[0] && e.Glyphs.Contains(fg[1])))
-                        hit.Add(e);
-                }
-                candidates = hit;
+                if (e.Title.Contains(f, StringComparison.Ordinal) && e.Length <= totalChars)
+                    hit.Add(e);
             }
-            else
-            {
-                var hit = new HashSet<LexEntry>();
-                foreach (var e in candidates)
-                    if (e.Title.Contains(f, StringComparison.Ordinal)) hit.Add(e);
-                candidates = hit;
-            }
+            candidates = hit;
         }
 
         all.AddRange(candidates);
@@ -507,7 +518,7 @@ public static class ForgePlanner
         int dismantleCost = toDismantle.Count;
         int materialCost = materials.Count;
 
-        // 签名：材料身份 + 拆解内容 + 升级等级
+        // 签名：材料身份 + 拆解内容 + 升级等级（用对象身份而非 GetHashCode，避免同名/同状碰撞）
         var sig = new System.Text.StringBuilder();
         sig.Append("U").Append(upgrade);
         foreach (var c in toDismantle) sig.Append("D").Append(IdOf(c));
@@ -554,7 +565,7 @@ public static class ForgePlanner
 
     private static string IdOf(CardModel c)
     {
-        try { return c.Id.Entry + "#" + c.GetHashCode().ToString("X"); }
+        try { return ForgeOps.IdentityOf(c); }
         catch { return c.GetHashCode().ToString("X"); }
     }
 }

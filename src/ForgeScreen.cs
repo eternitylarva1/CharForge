@@ -358,19 +358,10 @@ public sealed partial class ForgeScreen : CanvasLayer
     private string BuildAssistSignature()
     {
         if (_player == null) return "no-player";
+        // 材料实例身份（含牌名/强化/所在牌堆）+ 锁定状态（按实例区分）+ 搜索词 + 容器类型。
         var cards = ForgeOps.WorkingCards(_player);
-        var norm = cards.Select(c =>
-        {
-            var t = SafeTitle(c);
-            if (c is ScratchCard sc) t = sc.Glyph ?? t;
-            var up = 0;
-            try { up = c.CurrentUpgradeLevel; } catch { }
-            return t + "#" + up;
-        }).ToList();
-        norm.Sort(StringComparer.Ordinal);
-        var s = string.Join("|", norm);
-        var l = string.Join("|", _locked.Where(cards.Contains).Select(c => SafeTitle(c)).OrderBy(x => x, StringComparer.Ordinal));
-        return (ForgeOps.InCombat ? "C:" : "O:") + _searchText + "||" + s + "||" + l + "||" + ForgeOps.WorkingPile(_player);
+        var pool = ForgeOps.PoolSignature(_player, _locked);
+        return (ForgeOps.InCombat ? "C:" : "O:") + _searchText + "||" + pool + "||" + cards.Count;
     }
 
     private void RefreshAssist()
@@ -525,6 +516,7 @@ public sealed partial class ForgeScreen : CanvasLayer
             lockBtn.Pressed += () =>
             {
                 if (!_locked.Remove(capturedLock)) _locked.Add(capturedLock);
+                _assistPick = null;
                 RefreshAssist();
             };
             row.AddChild(lockBtn);

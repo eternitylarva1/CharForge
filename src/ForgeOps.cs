@@ -12,7 +12,9 @@ using MegaCrit.Sts2.Core.Runs;
 namespace CharForge;
 
 /// <summary>
-/// 拆字 / 拼字 的实际操作。
+/// 拆字 / 拼字 / 辅助一键炼成的实际执行层。
+/// 规则：先完成全部材料校验 → 移除材料（任何移除失败都恢复）→ 生成余字/字形卡 →
+/// 生成目标牌。生成阶段失败时回滚：把已生成的字形卡、目标牌收回，复原原材料。
 /// 战斗中材料/产物走玩家手牌（PileType.Hand），战斗外走牌组（PileType.Deck）。
 /// </summary>
 public static class ForgeOps
@@ -82,6 +84,56 @@ public static class ForgeOps
             Log.Error("读取手牌失败：" + e);
         }
         return list;
+    }
+
+    /// <summary>
+    /// 材料身份签名：实例身份 + 所在牌堆 + 牌名 + 强化等级 + 字形卡的字。
+    /// 用于缓存与执行前校验，保证「移出、换位、同名多实例、强化变化」都能区分。
+    /// </summary>
+    public static string CardIdentity(CardModel card)
+    {
+        try
+        {
+            var title = SafeTitleOf(card);
+            if (card is ScratchCard sc) title = sc.Glyph ?? title;
+            int up = 0;
+            try { up = card.CurrentUpgradeLevel; } catch { }
+            var pile = "";
+            try { pile = card.Pile?.Type.ToString() ?? "none"; } catch { }
+            return "I:" + IdentityOf(card) + "|" + title + "#" + up + "|" + pile;
+        }
+        catch
+        {
+            return "I:?";
+        }
+    }
+
+    /// <summary>
+    /// 牌池快照签名：当前容器里实际有哪些实例、什么顺序/所在堆、是否锁定。
+    /// 锁定集合按实例签名计入，因此同名同强化的两张牌也能区分。
+    /// </summary>
+    public static string PoolSignature(Player player, ICollection<CardModel> locked)
+    {
+        try
+        {
+            var cards = WorkingCards(player);
+            var parts = new List<string>();
+            foreach (var c in cards) parts.Add(CardIdentity(c));
+            parts.Sort(StringComparer.Ordinal);
+            var locks = new List<string>();
+            if (locked != null)
+                foreach (var c in locked)
+                {
+                    if (c == null) continue;
+                    locks.Add(CardIdentity(c));
+                }
+            locks.Sort(StringComparer.Ordinal);
+            return (InCombat ? "C:" : "O:") + WorkingPile(player) + "||" + string.Join(";", parts) + "||L:" + string.Join(";", locks);
+        }
+        catch
+        {
+            return "err";
+        }
     }
 
     /// <summary>自动提示：用当前材料里全部字形卡能拼出的牌（不要求玩家先选字）。</summary>
@@ -166,10 +218,17 @@ public static class ForgeOps
 
     public static async Task<CardModel> AddScratch(Player player, string glyph)
     {
+        var created = CreateScratch(player, glyph);
+        await AddToContainer(player, created);
+        return created;
+    }
+
+    /// <summary>只创建字形卡模型（不加入任何牌堆），用于批量校验与失败回滚。</summary>
+    private static CardModel CreateScratch(Player player, string glyph)
+    {
         var canonical = ModelDb.Card<ScratchCard>();
         var created = player.RunState.CreateCard(canonical, player);
         if (created is ScratchCard sc) sc.Glyph = glyph;
-        await AddToContainer(player, created);
         return created;
     }
 
@@ -182,7 +241,135 @@ public static class ForgeOps
         }
         else
         {
-            await CardPileCmd.Add(card, PileType.Deck, skipVisuals: true);
+            var results = await CardPileCmd.Add(new[] { card }, PileType.Deck, clonedBy: null, skipVisuals: true);
+            if (results.Count == 0 || !results[0].success)
+                throw new InvalidOperationException("加入牌组失败：" + SafeTitleOf(card));
+        }
+    }
+
+    private static CardModel CreateTarget(Player player, CardModel canonical, int level)
+    {
+        var created = player.RunState.CreateCard(canonical, player);
+        var max = Math.Max(0, created.MaxUpgradeLevel);
+        var up = Math.Clamp(level, 0, max);
+        for (var i = 0; i < up; i++) created.UpgradeInternal();
+        if (up > 0) created.FinalizeUpgradeInternal();
+        return created;
+    }
+
+    /// <summary>把一批牌安全移出当前容器：逐张记录结果，失败时把已移出的牌放回。</summary>
+    private static async Task<(bool ok, List<CardModel> removed, string error)> RemoveForRollback(Player player, IReadOnlyList<CardModel> cards)
+    {
+        var removed = new List<CardModel>();
+        try
+        {
+            foreach (var c in cards)
+            {
+                await RemoveFromContainer(player, new List<CardModel> { c });
+                if (!IsCardDetachedFromWorkingPile(c, out _))
+                {
+                    // 移出没有生效：把已移出的放回再报错
+                    await RestoreCards(player, removed);
+                    return (false, new List<CardModel>(), "材料移出失败：" + SafeTitleOf(c));
+                }
+                removed.Add(c);
+            }
+            if (cards.Count > 0)
+            {
+                // 批量移除：手牌里可能还有联动（弃牌堆等），统一再确认一次
+                var linger = cards.Where(c => !IsCardDetachedFromWorkingPile(c, out _)).ToList();
+                if (linger.Count > 0)
+                {
+                    await RemoveFromContainer(player, linger);
+                }
+            }
+            if (cards.Any(c => !IsCardDetachedFromWorkingPile(c, out _)))
+            {
+                await RestoreCards(player, removed);
+                return (false, new List<CardModel>(), "材料移出失败（状态变化）");
+            }
+            return (true, removed, "");
+        }
+        catch (Exception e)
+        {
+            await RestoreCards(player, removed);
+            return (false, new List<CardModel>(), "移除材料异常：" + e.Message);
+        }
+    }
+
+    private static bool IsCardDetachedFromWorkingPile(CardModel card, out string message)
+    {
+        message = "";
+        try
+        {
+            var want = InCombat ? PileType.Hand : PileType.Deck;
+            if (card.Pile == null || card.Pile.Type != want) return true;
+            message = "仍在原牌堆";
+            return false;
+        }
+        catch (Exception e)
+        {
+            message = e.Message;
+            return true;
+        }
+    }
+
+    /// <summary>把已移出的牌放回当前容器（尽量用普通 Add，避免重复触发“新生成”钩子）。</summary>
+    private static async Task RestoreCards(Player player, IReadOnlyList<CardModel> cards)
+    {
+        if (cards.Count == 0) return;
+        try
+        {
+            if (InCombat)
+            {
+                foreach (var c in cards)
+                {
+                    try
+                    {
+                        await CardPileCmd.Add(c, PileType.Hand, clonedBy: null, skipVisuals: true);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error("回滚材料失败：" + SafeTitleOf(c) + "：" + e.Message);
+                    }
+                }
+            }
+            else
+            {
+                foreach (var c in cards)
+                {
+                    try
+                    {
+                        await CardPileCmd.Add(c, PileType.Deck, clonedBy: null, skipVisuals: true);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error("回滚材料失败：" + SafeTitleOf(c) + "：" + e.Message);
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error("回滚材料异常：" + e);
+        }
+    }
+
+    /// <summary>收回刚生成的牌（不触发“失去牌”类逻辑：直接移出牌堆）。</summary>
+    private static async Task DiscardGenerated(Player player, IReadOnlyList<CardModel> cards)
+    {
+        foreach (var c in cards)
+        {
+            try
+            {
+                if (c.Pile == null) continue;
+                await RemoveFromContainer(player, new List<CardModel> { c });
+                c.HasBeenRemovedFromState = true;
+            }
+            catch (Exception e)
+            {
+                Log.Error("回滚生成牌失败：" + SafeTitleOf(c) + "：" + e.Message);
+            }
         }
     }
 
@@ -197,6 +384,7 @@ public static class ForgeOps
 
         if (!IsInWorkingPile(card, out var pileMsg))
             return (false, "这张牌不在可操作区");
+        if (InCombat && CombatManager.Instance.IsEnding) return (false, "战斗即将结束");
 
         string title;
         try { title = card.Title; } catch (Exception e) { Log.Warn("取牌名失败：" + e.Message); return (false, "取牌名失败"); }
@@ -209,8 +397,28 @@ public static class ForgeOps
         for (var i = 0; i < upgradeLevel; i++) pieces.Add("+");
         if (pieces.Count == 0) return (false, "这张牌的标题没有可拆的字");
 
-        await RemoveFromContainer(player, new List<CardModel> { card });
-        foreach (var p in pieces) await AddScratch(player, p);
+        // 预先建好全部字形卡模型（失败能直接丢，不会留下半截产物）
+        var generated = pieces.Select(p => CreateScratch(player, p)).ToList();
+        var (ok, removed, error) = await RemoveForRollback(player, new List<CardModel> { card });
+        if (!ok) return (false, error);
+
+        var added = new List<CardModel>();
+        try
+        {
+            foreach (var g in generated)
+            {
+                await AddToContainer(player, g);
+                added.Add(g);
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error("拆解生成失败，回滚：" + e);
+            await DiscardGenerated(player, added);
+            await RestoreCards(player, removed);
+            return (false, "拆解失败，材料已恢复");
+        }
+
         Log.Info($"拆解「{title}」→ {string.Join("", pieces)}");
         return (true, $"已拆解「{title}」→ {pieces.Count} 张");
     }
@@ -251,6 +459,7 @@ public static class ForgeOps
         if (player == null) return (false, "没有进行中的游戏");
         if (target == null) return (false, "未选择目标牌");
         if (selected == null || selected.Count == 0) return (false, "未选择字形卡");
+        if (InCombat && CombatManager.Instance.IsEnding) return (false, "战斗即将结束");
         var cards = selected.ToList();
         foreach (var c in cards)
         {
@@ -275,13 +484,33 @@ public static class ForgeOps
         var level = Math.Min(plusCount, maxLevel);
         var leftoverPlus = plusCount - level;
 
-        await RemoveFromContainer(player, cards);
-        var created = player.RunState.CreateCard(fresh.Entry.Card, player);
-        for (var i = 0; i < level; i++) created.UpgradeInternal();
-        if (level > 0) created.FinalizeUpgradeInternal();
-        await AddToContainer(player, created);
-        foreach (var ch in fresh.Leftover) await AddScratch(player, ch);
-        for (var i = 0; i < leftoverPlus; i++) await AddScratch(player, "+");
+        // 预建全部产物
+        var generatedLeftover = new List<CardModel>();
+        foreach (var ch in fresh.Leftover) generatedLeftover.Add(CreateScratch(player, ch.ToString()));
+        for (var i = 0; i < leftoverPlus; i++) generatedLeftover.Add(CreateScratch(player, "+"));
+        var created = CreateTarget(player, fresh.Entry.Card, level);
+
+        var (ok, removed, error) = await RemoveForRollback(player, cards);
+        if (!ok) return (false, error);
+
+        var added = new List<CardModel>();
+        try
+        {
+            foreach (var g in generatedLeftover)
+            {
+                await AddToContainer(player, g);
+                added.Add(g);
+            }
+            await AddToContainer(player, created);
+            added.Add(created);
+        }
+        catch (Exception e)
+        {
+            Log.Error("拼字生成失败，回滚：" + e);
+            await DiscardGenerated(player, added);
+            await RestoreCards(player, removed);
+            return (false, "拼字失败，材料已恢复");
+        }
 
         var finalTitle = Lexicon.DisplayTitle(fresh.Entry.Title, level);
         Log.Info($"拼字：{string.Join("", glyphs)}{new string('+', plusCount)} → 「{finalTitle}」，剩余「{fresh.Leftover}」{new string('+', leftoverPlus)}");
@@ -294,30 +523,32 @@ public static class ForgeOps
     // ---------- 辅助模式：一键执行整条路径 ----------
 
     /// <summary>
-    /// 执行一条辅助路径：一次完成「拆解普通牌 → 消耗所需字形 → 生成目标牌（含升级）→ 余字/多余加号变回字形卡」。
-    /// 不要求玩家提前手动拆牌。所有操作一次性完成。
+    /// 执行一条辅助路径：先完整校验材料身份与数量 → 移除材料 → 生成余字/字形卡 → 生成目标牌。
+    /// 每个阶段失败都会回滚到操作前的材料状态，不丢牌、不重复生成。
     /// </summary>
     public static async Task<(bool ok, string message)> ExecutePlanAsync(Player player, ForgePlan plan)
     {
         if (player == null) return (false, "没有进行中的游戏");
         if (plan == null) return (false, "未选择方案");
         if (plan.Materials == null || plan.Materials.Count == 0) return (false, "方案没有材料");
-        if (InCombat && CombatManager.Instance.IsEnding) return (false, "战斗即将结束");
+        if (!CanForge(player)) return (false, "现在不能炼字（战斗即将结束）");
         if (InCombat && !CanAddToCombat(plan.Target.Card)) return (false, "这张牌不能在战斗内生成");
 
-        // 校验材料快照仍然有效（防止牌堆在方案生成后变化）
+        // 1) 校验：材料必须是当前容器里互不重复的实例，拆解材料必须是普通牌
+        var seen = new HashSet<CardModel>();
         foreach (var c in plan.Materials)
         {
+            if (c == null) return (false, "材料为空，请刷新辅助页");
+            if (!seen.Add(c)) return (false, "方案里材料重复，请刷新辅助页");
             if (!IsInWorkingPile(c, out _)) return (false, "材料已变化，请刷新辅助页");
+            if (plan.ToDismantle.Contains(c) && c is ScratchCard) return (false, "方案里的拆解材料不合法");
         }
-
-        var dismantle = plan.ToDismantle;
-        foreach (var c in dismantle)
+        foreach (var c in plan.ToDismantle)
         {
-            if (c is ScratchCard) return (false, "方案里的拆解材料不合法");
+            if (!seen.Contains(c)) return (false, "拆解材料不在方案里，请刷新辅助页");
         }
 
-        // 验证：所有材料的字能满足目标需求 + 升级消耗
+        // 2) 校验：材料字 + 加号能满足目标与升级
         var have = new Dictionary<char, int>();
         var havePlus = 0;
         foreach (var c in plan.Materials)
@@ -330,36 +561,58 @@ public static class ForgeOps
         {
             if (!have.TryGetValue(kv.Key, out var n) || n < kv.Value) return (false, "材料已不足，请刷新辅助页");
         }
-        if (plan.Upgrade > 0 && havePlus < plan.Upgrade) return (false, "加号不足，请刷新辅助页");
+        var maxUpgrade = Math.Max(0, plan.Target.Card.MaxUpgradeLevel);
+        var level = Math.Clamp(plan.Upgrade, 0, maxUpgrade);
+        if (level > 0 && havePlus < level) return (false, "加号不足，请刷新辅助页");
 
-        // 1) 移除所有材料（普通牌与字形卡）
-        await RemoveFromContainer(player, plan.Materials);
+        // 3) 重新推导实际产出：目标字从材料扣除，剩余字与多余「+」变回字形卡。
+        //    不轻信 plan.Leftover：以当前材料实算为准，避免方案与材料不同步时多出/少出字形卡。
+        var leftover = new Dictionary<char, int>();
+        foreach (var kv in have)
+        {
+            if (kv.Key == '+') continue;
+            var used = plan.Target.Need.TryGetValue(kv.Key, out var u) ? u : 0;
+            if (kv.Value > used) leftover[kv.Key] = kv.Value - used;
+        }
+        var leftoverPlus = havePlus - level;
+        if (leftoverPlus > 0) leftover['+'] = leftoverPlus;
 
-        // 2) 余字：拆解出来的字超出目标需求的部分 + 多余「+」→ 直接变回字形卡
-        var leftover = new Dictionary<char, int>(plan.Leftover);
+        // 预建全部生成牌（失败时可直接丢弃，不留下半截）
+        var preLeftover = new List<CardModel>();
         foreach (var kv in leftover)
         {
-            if (kv.Key == '+')
+            for (var i = 0; i < kv.Value; i++) preLeftover.Add(CreateScratch(player, kv.Key.ToString()));
+        }
+        var target = CreateTarget(player, plan.Target.Card, level);
+
+        // 4) 移除材料
+        var (ok, removed, error) = await RemoveForRollback(player, plan.Materials.ToList());
+        if (!ok) return (false, error);
+
+        // 5) 生成余字与目标牌
+        var added = new List<CardModel>();
+        try
+        {
+            foreach (var g in preLeftover)
             {
-                for (int i = 0; i < kv.Value; i++) await AddScratch(player, "+");
+                await AddToContainer(player, g);
+                added.Add(g);
             }
-            else
-            {
-                for (int i = 0; i < kv.Value; i++) await AddScratch(player, kv.Key.ToString());
-            }
+            await AddToContainer(player, target);
+            added.Add(target);
+        }
+        catch (Exception e)
+        {
+            Log.Error("辅助炼成生成失败，回滚：" + e);
+            await DiscardGenerated(player, added);
+            await RestoreCards(player, removed);
+            return (false, "炼成失败，材料已恢复");
         }
 
-        // 3) 生成目标牌（带强化）
-        var created = player.RunState.CreateCard(plan.Target.Card, player);
-        var level = Math.Min(plan.Upgrade, Math.Max(0, created.MaxUpgradeLevel));
-        for (var i = 0; i < level; i++) created.UpgradeInternal();
-        if (level > 0) created.FinalizeUpgradeInternal();
-        await AddToContainer(player, created);
-
         var title = Lexicon.DisplayTitle(plan.Target.Title, level);
-        Log.Info($"辅助炼成：拆 {dismantle.Count} 张，消耗字 {CountText(plan.Target.Need)}，生成「{title}」，余字 {CountText(plan.Leftover)}");
+        Log.Info($"辅助炼成：拆 {plan.ToDismantle.Count} 张，消耗字 {CountText(plan.Target.Need)}，生成「{title}」，余字 {CountText(leftover)}");
         var msg = $"已炼成「{title}」";
-        if (dismantle.Count > 0) msg += $" · 牺牲 {dismantle.Count} 张";
+        if (plan.ToDismantle.Count > 0) msg += $" · 牺牲 {plan.ToDismantle.Count} 张";
         if (leftover.Count > 0) msg += " · 余字已变回字形卡";
         return (true, msg);
     }
@@ -372,13 +625,27 @@ public static class ForgeOps
         {
             if (kv.Key == '+')
             {
-                for (int i = 0; i < kv.Value; i++) sb.Append('+');
+                for (var i = 0; i < kv.Value; i++) sb.Append('+');
             }
             else
             {
-                for (int i = 0; i < kv.Value; i++) sb.Append(kv.Key);
+                for (var i = 0; i < kv.Value; i++) sb.Append(kv.Key);
             }
         }
         return sb.Length == 0 ? "无" : sb.ToString();
+    }
+
+    /// <summary>实例身份（与 ForgePlanner 共用）：不受牌堆状态影响的对象标识。</summary>
+    internal static string IdentityOf(CardModel card)
+    {
+        try
+        {
+            var id = card.Id?.Entry ?? "?";
+            return id + "@" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(card).ToString("X");
+        }
+        catch
+        {
+            return "?";
+        }
     }
 }

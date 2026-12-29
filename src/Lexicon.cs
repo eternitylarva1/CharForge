@@ -212,7 +212,7 @@ public static class Lexicon
     /// <summary>全部含字目标，按「能命中的字数多者优先」排好；辅助求解按此顺序尝试。</summary>
     public static List<LexEntry> ByGlyphRarity => _sortedByGlyphRarity;
 
-    /// <summary>给定已选字，返回所有能被拼出的原版牌（含剩余字）。走字数与单字索引。</summary>
+    /// <summary>给定已选字，返回所有能被拼出的原版牌（含剩余字）。用单字倒排取并集，再过滤。</summary>
     public static List<ForgeCandidate> FindTargets(IReadOnlyList<char> selected)
     {
         var pool = Count(selected);
@@ -221,17 +221,13 @@ public static class Lexicon
         var maxLen = 0;
         foreach (var kv in pool) maxLen += kv.Value;
 
-        // 用最短缺字作为主索引（单字倒排），再过滤
-        char key = '\0';
-        var keyCount = int.MaxValue;
-        foreach (var kv in pool)
-        {
-            if (kv.Value < keyCount) { keyCount = kv.Value; key = kv.Key; }
-        }
-        var prim = WithGlyph(key);
-        if (prim.Count == 0) return result;
+        // 候选 = 所含任一字出现在材料里的目标（并集）；不要求目标必须包含某个特定的「最少字数」的字。
+        var candidates = new HashSet<LexEntry>();
+        foreach (var ch in pool.Keys)
+            foreach (var e in WithGlyph(ch))
+                if (e.Length <= maxLen) candidates.Add(e);
 
-        foreach (var entry in prim)
+        foreach (var entry in candidates)
         {
             if (entry.Length > maxLen) continue;
             if (!Covers(pool, entry.Need)) continue;
