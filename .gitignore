@@ -1,0 +1,9 @@
+**/bin/
+**/obj/
+**/.sts2-test/
+**/mod/
+**/mod-deps/
+mods_staged/
+test-run.log
+*.user
+.vs/

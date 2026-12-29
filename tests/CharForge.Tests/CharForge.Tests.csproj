@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>CharForge.Tests</AssemblyName>
+    <RootNamespace>CharForge.Tests</RootNamespace>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+
+    <Sts2Path>C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2</Sts2Path>
+    <Sts2TestXdgDataHome>$(MSBuildProjectDirectory)/.sts2-test</Sts2TestXdgDataHome>
+    <Sts2MainModId>CharForge</Sts2MainModId>
+    <Sts2TestModName>炼字坊 测试</Sts2TestModName>
+
+    <NoWarn>$(NoWarn);CS8618;CS8632</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="TestTheSpire" Version="0.1.8" />
+    <PackageReference Include="xunit.v3.assert" Version="3.2.2" />
+    <PackageReference Include="Alchyr.Sts2.BaseLib" Version="3.4.9" PrivateAssets="all" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="CharForge">
+      <HintPath>..\..\src\bin\Release\CharForge.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

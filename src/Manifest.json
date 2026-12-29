@@ -1,0 +1,16 @@
+{
+  "id": "CharForge",
+  "name": "炼字坊",
+  "author": "eternitylarva1",
+  "description": "把牌名拆成单字、字卡进入牌组；在战斗外把字卡拼回原版卡牌。会跨角色、跨稀有度，无情破坏平衡。",
+  "version": "0.1.0",
+  "has_dll": true,
+  "has_pck": false,
+  "affects_gameplay": true,
+  "dependencies": [
+    {
+      "id": "BaseLib",
+      "min_version": "3.4.9"
+    }
+  ]
+}
