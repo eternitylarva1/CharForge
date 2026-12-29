@@ -40,7 +40,8 @@ public sealed class ScratchCard : CustomCardModel
 
     public override string Title => string.IsNullOrEmpty(_glyph) ? "残字" : _glyph;
 
-    public override bool CanBeGeneratedInCombat => false;
+    /// <summary>战斗中炼字生成的目标牌也可以是任意牌池里的牌，这里放开生成限制。</summary>
+    public override bool CanBeGeneratedInCombat => true;
 
     public override List<(string, string)>? Localization => new List<(string, string)>
     {

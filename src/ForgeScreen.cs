@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using Godot;
 using MegaCrit.Sts2.Core.Context;
@@ -13,22 +14,27 @@ using MegaCrit.Sts2.Core.Runs;
 
 namespace CharForge;
 
-/// <summary>炼字坊主界面：拆字 / 拼字 两页，全部用 Godot 控件自绘，不用游戏默认皮肤。</summary>
+/// <summary>炼字坊主界面：拆字 / 拼字 / 辅助 三页，全部用 Godot 控件自绘，不用游戏默认皮肤。</summary>
 public sealed partial class ForgeScreen : CanvasLayer
 {
     private static ForgeScreen? _open;
 
+    private enum Mode { Dismantle, Compose, Assist }
+
     private Player? _player;
-    private bool _compose;
+    private Mode _mode = Mode.Dismantle;
     private bool _busy;
 
     private Label _leftTitle = null!;
     private VBoxContainer _leftList = null!;
+    private VBoxContainer _assistLeftBox = null!;
     private VBoxContainer _rightHost = null!;
     private Label _statusLabel = null!;
     private Button _actionButton = null!;
     private Button _tabDismantle = null!;
     private Button _tabCompose = null!;
+    private Button _tabAssist = null!;
+    private Label _subtitle = null!;
 
     // 拆字状态
     private CardModel? _dismantlePick;
@@ -39,6 +45,16 @@ public sealed partial class ForgeScreen : CanvasLayer
     private List<ForgeCandidate> _autoHints = new();
     private ForgeCandidate? _target;
 
+    // 辅助状态
+    private readonly HashSet<CardModel> _locked = new();
+    private string _searchText = "";
+    private LineEdit? _searchEdit;
+    private string _assistSignature = "";
+    private double _assistTimer;
+    private List<ForgePlan> _assistPlans = new();
+    private List<ForgePlan> _assistTargets = new();
+    private ForgePlan? _assistPick;
+
     private static readonly Color ColBg = new Color(0.069f, 0.078f, 0.110f, 0.985f);
     private static readonly Color ColBorder = new Color(0.30f, 0.35f, 0.46f, 0.9f);
     private static readonly Color ColAccent = new Color(0.49f, 0.84f, 0.79f, 1f);
@@ -48,6 +64,7 @@ public sealed partial class ForgeScreen : CanvasLayer
     private static readonly Color ColRowBg = new Color(0.115f, 0.128f, 0.175f, 0.96f);
     private static readonly Color ColRowSel = new Color(0.12f, 0.26f, 0.25f, 0.98f);
     private static readonly Color ColHintBg = new Color(0.085f, 0.098f, 0.135f, 0.96f);
+    private static readonly Color ColGold = new Color(0.95f, 0.80f, 0.45f, 1f);
 
     // ---------- 打开 / 关闭 ----------
 
@@ -100,6 +117,21 @@ public sealed partial class ForgeScreen : CanvasLayer
         {
             CloseScreen();
             GetViewport()?.SetInputAsHandled();
+        }
+    }
+
+    public override void _Process(double delta)
+    {
+        if (_mode != Mode.Assist || _busy || _player == null) return;
+        _assistTimer += delta;
+        if (_assistTimer < 0.5) return;
+        _assistTimer = 0;
+        // 轻量检查：只比对签名，变了才重建
+        var sig = BuildAssistSignature();
+        if (sig != _assistSignature)
+        {
+            _assistSignature = sig;
+            RefreshAssist();
         }
     }
 
@@ -156,15 +188,20 @@ public sealed partial class ForgeScreen : CanvasLayer
         titleBox.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(titleBox);
         titleBox.AddChild(MakeLabel("炼字坊", 30, ColCream, true));
-        titleBox.AddChild(MakeLabel("拆字 · 拼字", 13, ColMuted));
+        _subtitle = MakeLabel("拆字 · 拼字", 13, ColMuted);
+        titleBox.AddChild(_subtitle);
 
         _tabDismantle = MakeTabButton("拆 字");
-        _tabDismantle.Pressed += () => SwitchMode(false);
+        _tabDismantle.Pressed += () => SwitchMode(Mode.Dismantle);
         header.AddChild(_tabDismantle);
 
         _tabCompose = MakeTabButton("拼 字");
-        _tabCompose.Pressed += () => SwitchMode(true);
+        _tabCompose.Pressed += () => SwitchMode(Mode.Compose);
         header.AddChild(_tabCompose);
+
+        _tabAssist = MakeTabButton("辅 助");
+        _tabAssist.Pressed += () => SwitchMode(Mode.Assist);
+        header.AddChild(_tabAssist);
 
         var close = new Button
         {
@@ -193,6 +230,9 @@ public sealed partial class ForgeScreen : CanvasLayer
         _leftTitle = MakeLabel("", 15, ColText, true);
         left.AddChild(_leftTitle);
 
+        _assistLeftBox = BuildAssistHeader();
+        left.AddChild(_assistLeftBox);
+
         var leftScroll = new ScrollContainer
         {
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
@@ -208,6 +248,7 @@ public sealed partial class ForgeScreen : CanvasLayer
         {
             CustomMinimumSize = new Vector2(540f, 0f),
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
         };
         _rightHost.AddThemeConstantOverride("separation", 10);
         body.AddChild(_rightHost);
@@ -234,14 +275,57 @@ public sealed partial class ForgeScreen : CanvasLayer
         RefreshAll();
     }
 
-    private void SwitchMode(bool compose)
+    private VBoxContainer BuildAssistHeader()
     {
-        if (_compose == compose) return;
-        _compose = compose;
+        var box = new VBoxContainer();
+        box.AddThemeConstantOverride("separation", 6);
+        box.Visible = false;
+
+        var searchRow = new HBoxContainer();
+        searchRow.AddThemeConstantOverride("separation", 8);
+        _searchEdit = new LineEdit
+        {
+            PlaceholderText = "搜索目标牌名（汉字）",
+            CustomMinimumSize = new Vector2(0f, 34f),
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            FocusMode = Control.FocusModeEnum.Click,
+        };
+        _searchEdit.Text = _searchText;
+        _searchEdit.TextChanged += t =>
+        {
+            _searchText = t ?? "";
+            RefreshAssist();
+        };
+        searchRow.AddChild(_searchEdit);
+
+        var clearBtn = new Button { Text = "清空", CustomMinimumSize = new Vector2(64f, 34f), FocusMode = Control.FocusModeEnum.None };
+        clearBtn.Pressed += () =>
+        {
+            _searchText = "";
+            if (_searchEdit != null) _searchEdit.Text = "";
+            RefreshAssist();
+        };
+        searchRow.AddChild(clearBtn);
+
+        var refreshBtn = new Button { Text = "刷新", CustomMinimumSize = new Vector2(64f, 34f), FocusMode = Control.FocusModeEnum.None };
+        refreshBtn.Pressed += () =>
+        {
+            RefreshAssist();
+        };
+        searchRow.AddChild(refreshBtn);
+        box.AddChild(searchRow);
+        return box;
+    }
+
+    private void SwitchMode(Mode mode)
+    {
+        if (_mode == mode) return;
+        _mode = mode;
         _target = null;
         _candidates.Clear();
         _selected.Clear();
         _dismantlePick = null;
+        _assistPick = null;
         _statusLabel.Text = "";
         RefreshAll();
     }
@@ -255,6 +339,8 @@ public sealed partial class ForgeScreen : CanvasLayer
         RebuildLeft();
         RebuildRight();
         UpdateFooter();
+        _subtitle.Text = _mode == Mode.Assist ? "辅助炼成 · 自动拆拼" : "拆字 · 拼字";
+        if (_assistLeftBox != null) _assistLeftBox.Visible = _mode == Mode.Assist;
     }
 
     private void RecomputeAutoHints()
@@ -264,12 +350,78 @@ public sealed partial class ForgeScreen : CanvasLayer
 
     private void StyleTabs()
     {
-        ApplyTabStyle(_tabDismantle, !_compose);
-        ApplyTabStyle(_tabCompose, _compose);
+        ApplyTabStyle(_tabDismantle, _mode == Mode.Dismantle);
+        ApplyTabStyle(_tabCompose, _mode == Mode.Compose);
+        ApplyTabStyle(_tabAssist, _mode == Mode.Assist);
+    }
+
+    private string BuildAssistSignature()
+    {
+        if (_player == null) return "no-player";
+        var cards = ForgeOps.WorkingCards(_player);
+        var norm = cards.Select(c =>
+        {
+            var t = SafeTitle(c);
+            if (c is ScratchCard sc) t = sc.Glyph ?? t;
+            var up = 0;
+            try { up = c.CurrentUpgradeLevel; } catch { }
+            return t + "#" + up;
+        }).ToList();
+        norm.Sort(StringComparer.Ordinal);
+        var s = string.Join("|", norm);
+        var l = string.Join("|", _locked.Where(cards.Contains).Select(c => SafeTitle(c)).OrderBy(x => x, StringComparer.Ordinal));
+        return (ForgeOps.InCombat ? "C:" : "O:") + _searchText + "||" + s + "||" + l + "||" + ForgeOps.WorkingPile(_player);
+    }
+
+    private void RefreshAssist()
+    {
+        if (_player == null) return;
+        _assistSignature = BuildAssistSignature();
+        var cards = ForgeOps.WorkingCards(_player);
+        // 清理已不在当前牌堆的锁定项
+        _locked.RemoveWhere(c => !cards.Contains(c));
+        try
+        {
+            var filter = _searchText;
+            if (string.IsNullOrWhiteSpace(filter))
+            {
+                _assistPlans = ForgePlanner.FindPlans(_player.NetId, cards, _locked, null, null, ForgePlanner.MaxTargetsUnfiltered);
+            }
+            else
+            {
+                _assistPlans = ForgePlanner.FindPlans(_player.NetId, cards, _locked, null, filter, ForgePlanner.MaxTargetsUnfiltered);
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error("辅助计算异常：" + e);
+            _assistPlans = new List<ForgePlan>();
+        }
+
+        // 目标列表：每个目标取最佳路径；方案列表：全部（已按目标/代价排好）
+        _assistTargets = _assistPlans.Where(p => p.IsBest).ToList();
+        if (_assistPick != null)
+        {
+            var prevSig = _assistPick.Signature;
+            var prevId = _assistPick.Target.Card.Id;
+            _assistPick = _assistPlans.FirstOrDefault(p => p.Signature == prevSig && p.Target.Card.Id.Equals(prevId));
+        }
+        if (_assistPick == null)
+            _assistPick = _assistTargets.FirstOrDefault();
+
+        RebuildLeft();
+        RebuildRight();
+        UpdateFooter();
     }
 
     private void RebuildLeft()
     {
+        if (_mode == Mode.Assist)
+        {
+            RebuildLeftAssist();
+            return;
+        }
+
         Clear(_leftList);
 
         if (_player == null)
@@ -278,9 +430,9 @@ public sealed partial class ForgeScreen : CanvasLayer
             return;
         }
 
-        var deck = ForgeOps.DeckCards(_player);
+        var deck = ForgeOps.WorkingCards(_player);
 
-        if (!_compose)
+        if (_mode == Mode.Dismantle)
         {
             if (_dismantlePick != null && !deck.Contains(_dismantlePick)) _dismantlePick = null;
             int shown = 0;
@@ -305,11 +457,11 @@ public sealed partial class ForgeScreen : CanvasLayer
             }
             _leftTitle.Text = shown == 0
                 ? "牌组 · 无可拆"
-                : $"牌组 · 可拆 {shown}";
+                : $"{(ForgeOps.InCombat ? "手牌" : "牌组")} · 可拆 {shown}";
         }
         else
         {
-            // 清掉已不在牌组里的选中项
+            // 清掉已不在当前容器里的选中项
             var glyphCards = deck.Where(c => c is ScratchCard).ToList();
             _selected.RemoveWhere(c => !glyphCards.Contains(c));
 
@@ -330,6 +482,57 @@ public sealed partial class ForgeScreen : CanvasLayer
                 ? "字形卡 · 无"
                 : $"字形卡 · {_selected.Count}/{shown} · 可拼 {_autoHints.Count}";
         }
+    }
+
+    private void RebuildLeftAssist()
+    {
+        _leftTitle.Text = _player == null ? "没有进行中的游戏" : (ForgeOps.InCombat ? "手牌材料" : "牌组材料");
+        Clear(_leftList);
+        if (_player == null) return;
+
+        var cards = ForgeOps.WorkingCards(_player);
+        _locked.RemoveWhere(c => !cards.Contains(c));
+
+        // 材料行：普通牌（可拆）+ 字形卡（直接消耗）；每行带锁定开关
+        foreach (var card in cards)
+        {
+            var row = new HBoxContainer();
+            row.AddThemeConstantOverride("separation", 8);
+
+            var isScratch = card is ScratchCard;
+            string title = isScratch ? $"字形卡「{SafeTitle(card)}」" : SafeTitle(card);
+            string meta = isScratch ? "直接消耗" : RowMeta(card);
+            var btn = MakeRowButton($"{title}   ·   {meta}", _assistPick != null && _assistPick.Materials.Contains(card), 15);
+            btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            var capturedCard = card;
+            btn.Pressed += () =>
+            {
+                var t = SafeTitle(capturedCard);
+                if (!isScratch) { _searchText = t; if (_searchEdit != null) _searchEdit.Text = t; }
+                RefreshAssist();
+            };
+            row.AddChild(btn);
+
+            var lockBtn = new Button
+            {
+                Text = _locked.Contains(card) ? "🔒" : "🔓",
+                TooltipText = _locked.Contains(card) ? "已锁定：不会进入路径（点击解锁）" : "点击锁定：不会进入路径",
+                CustomMinimumSize = new Vector2(40f, 34f),
+                FocusMode = Control.FocusModeEnum.None,
+                ToggleMode = false,
+            };
+            var capturedLock = card;
+            lockBtn.Pressed += () =>
+            {
+                if (!_locked.Remove(capturedLock)) _locked.Add(capturedLock);
+                RefreshAssist();
+            };
+            row.AddChild(lockBtn);
+
+            _leftList.AddChild(row);
+        }
+
+        _leftTitle.Text = $"{(_player != null && ForgeOps.InCombat ? "手牌" : "牌组")} · {cards.Count} 张 · 锁定 {_locked.Count}";
     }
 
     private void ToggleGlyph(CardModel card)
@@ -365,8 +568,9 @@ public sealed partial class ForgeScreen : CanvasLayer
     private void RebuildRight()
     {
         Clear(_rightHost);
-        if (!_compose) RebuildRightDismantle();
-        else RebuildRightCompose();
+        if (_mode == Mode.Dismantle) RebuildRightDismantle();
+        else if (_mode == Mode.Compose) RebuildRightCompose();
+        else RebuildRightAssist();
     }
 
     private void RebuildRightDismantle()
@@ -386,7 +590,7 @@ public sealed partial class ForgeScreen : CanvasLayer
         _rightHost.AddChild(row);
         foreach (var ch in glyphs) row.AddChild(MakeGlyphTile(ch.ToString(), false));
         for (var i = 0; i < ups; i++) row.AddChild(MakeGlyphTile("+", false));
-        row.AddChild(MakeLabel("→ 牌组", 13, ColMuted));
+        row.AddChild(MakeLabel("→ " + (ForgeOps.InCombat ? "手牌" : "牌组"), 13, ColMuted));
     }
 
     private void RebuildRightCompose()
@@ -473,6 +677,149 @@ public sealed partial class ForgeScreen : CanvasLayer
             14, ColMuted));
     }
 
+    // ---------- 辅助：右侧方案列表 + 详情 ----------
+
+    private void RebuildRightAssist()
+    {
+        if (_player == null)
+        {
+            _rightHost.AddChild(MakeLabel("没有进行中的游戏", 14, ColMuted));
+            return;
+        }
+
+        _rightHost.AddChild(MakeLabel(
+            _searchText.Trim().Length == 0
+                ? $"可炼成目标 {_assistTargets.Count} 个"
+                : $"「{_searchText.Trim()}」匹配到 {_assistTargets.Count} 个目标",
+            15, ColAccent, true));
+
+        if (_assistTargets.Count == 0)
+        {
+            _rightHost.AddChild(MakeLabel("没有可行目标（可能材料不足，或目标被锁定/不可生成）", 14, ColMuted));
+            return;
+        }
+
+        var scroll = new ScrollContainer
+        {
+            CustomMinimumSize = new Vector2(0f, 240f),
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+        };
+        _rightHost.AddChild(scroll);
+
+        var list = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        list.AddThemeConstantOverride("separation", 6);
+        scroll.AddChild(list);
+
+        foreach (var p in _assistTargets)
+        {
+            var variants = _assistPlans.Where(x => x.Target.Card.Id.Equals(p.Target.Card.Id)).ToList();
+            bool active = _assistPick != null && _assistPick.Target.Card.Id.Equals(p.Target.Card.Id)
+                          && _assistPick.Signature == p.Signature;
+            string line = $"{p.TargetTitle}   ·   {(active ? "当前" : "推荐")}   ·   拆 {p.DismantleCost} / 耗 {p.MaterialCost}";
+            var btn = MakeRowButton(line, active, 15);
+            btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            var captured = p;
+            btn.Pressed += () =>
+            {
+                _assistPick = captured;
+                RebuildLeft();
+                RebuildRight();
+                UpdateFooter();
+            };
+            list.AddChild(btn);
+
+            // 同一目标的其他方案（列出前若干条）
+            if (variants.Count > 1)
+            {
+                foreach (var v in variants)
+                {
+                    if (v.Signature == p.Signature) continue;
+                    bool vActive = _assistPick != null && _assistPick.Signature == v.Signature
+                                   && _assistPick.Target.Card.Id.Equals(v.Target.Card.Id);
+                    var vb = MakeRowButton($"↳ 方案 {v.Rank + 1}：{v.TargetTitle}   ·   拆 {v.DismantleCost} / 耗 {v.MaterialCost}   ·   余字 {TextOf(v.Leftover)}", vActive, 13);
+                    var capturedV = v;
+                    vb.Pressed += () =>
+                    {
+                        _assistPick = capturedV;
+                        RebuildLeft();
+                        RebuildRight();
+                        UpdateFooter();
+                    };
+                    list.AddChild(vb);
+                }
+            }
+        }
+
+        if (_assistPick == null) return;
+
+        // 选中方案详情
+        _rightHost.AddChild(MakeLabel("方案详情", 15, ColAccent, true));
+        var plan = _assistPick;
+
+        var detail = new PanelContainer();
+        detail.AddThemeStyleboxOverride("panel", Box(ColHintBg, ColBorder, 10, 1, 12, 10));
+        _rightHost.AddChild(detail);
+        var dv = new VBoxContainer();
+        dv.AddThemeConstantOverride("separation", 4);
+        detail.AddChild(dv);
+
+        dv.AddChild(MakeLabel($"目标：{plan.TargetTitle}", 18, ColCream, true));
+
+        var sac = plan.ToDismantle.Count == 0
+            ? "无（只用已有字形卡）"
+            : string.Join("、", plan.ToDismantle.Select(c => SafeTitle(c)));
+        AddWrapped(dv, $"需要牺牲的牌：{sac}");
+        if (plan.ToDismantle.Count > 0)
+            AddWrapped(dv, $"牺牲牌产出：{string.Join(" ", plan.ToDismantle.Select(ProducedText))}");
+
+        AddWrapped(dv, $"消耗的文字：{TextOf(plan.ConsumedGlyphs)}");
+        AddWrapped(dv, $"剩余的文字：{TextOf(plan.Leftover)}");
+        AddWrapped(dv, $"产物强化：+{plan.Upgrade}（上限 +{plan.MaxUpgrade}）");
+        AddWrapped(dv, $"代价：拆 {plan.DismantleCost} 张 · 总材料 {plan.MaterialCost} 张");
+        AddWrapped(dv, "其他方案见上方「↳」；锁定的卡不会进入路径。");
+
+        _rightHost.AddChild(BuildPreview(plan.Target.Card, plan.Upgrade));
+    }
+
+    private static void AddWrapped(VBoxContainer parent, string text)
+    {
+        var l = MakeLabel(text, 14, ColText);
+        l.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        l.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        parent.AddChild(l);
+    }
+
+    private static string ProducedText(CardModel c)
+    {
+        var t = SafeTitle(c);
+        var g = Lexicon.GlyphsOf(t);
+        var p = 0;
+        try { p = c.CurrentUpgradeLevel; } catch { }
+        var sb = new StringBuilder();
+        foreach (var ch in g) sb.Append(ch);
+        for (int i = 0; i < p; i++) sb.Append('+');
+        return sb.Length == 0 ? $"{t}?" : sb.ToString();
+    }
+
+    private static string TextOf(Dictionary<char, int> d)
+    {
+        if (d.Count == 0) return "无";
+        var sb = new StringBuilder();
+        foreach (var kv in d)
+        {
+            if (kv.Key == '+')
+            {
+                for (int i = 0; i < kv.Value; i++) sb.Append('+');
+            }
+            else
+            {
+                for (int i = 0; i < kv.Value; i++) sb.Append(kv.Key);
+            }
+        }
+        return sb.Length == 0 ? "无" : sb.ToString();
+    }
+
     private void OnSuggestionClicked(ForgeCandidate cand, bool autoMode)
     {
         if (_busy) return;
@@ -493,7 +840,7 @@ public sealed partial class ForgeScreen : CanvasLayer
         UpdateFooter();
     }
 
-    /// <summary>按一条自动提示，从牌组字形卡里勾选它需要的最少字卡（含加号），并选中目标牌预览。</summary>
+    /// <summary>按一条自动提示，从当前容器字形卡里勾选它需要的最少字卡（含加号），并选中目标牌预览。</summary>
     private bool AutoSelectFor(LexEntry entry, int upgrade)
     {
         if (_player == null) return false;
@@ -512,17 +859,23 @@ public sealed partial class ForgeScreen : CanvasLayer
     {
         if (_actionButton == null) return;
 
-        if (!_compose)
+        if (_mode == Mode.Dismantle)
         {
             _actionButton.Text = _dismantlePick != null ? $"拆解「{SafeTitle(_dismantlePick)}」" : "拆解";
             _actionButton.Disabled = _busy || _dismantlePick == null;
-            _actionButton.TooltipText = "原牌离开牌组，每个汉字变成一张字形卡";
+            _actionButton.TooltipText = "原牌离开" + (ForgeOps.InCombat ? "手牌" : "牌组") + "，每个汉字变成一张字形卡";
         }
-        else
+        else if (_mode == Mode.Compose)
         {
             _actionButton.Text = _target != null ? $"合成「{Lexicon.DisplayTitle(_target.Entry.Title, _target.Upgrade)}」" : "合成";
             _actionButton.Disabled = _busy || _target == null || _selected.Count == 0;
             _actionButton.TooltipText = "消耗选中的字形卡，余字变回字形卡";
+        }
+        else
+        {
+            _actionButton.Text = _assistPick != null ? $"一键炼成「{_assistPick.TargetTitle}」" : "一键炼成";
+            _actionButton.Disabled = _busy || _assistPick == null;
+            _actionButton.TooltipText = "一次完成拆解普通牌、消耗所需字、生成目标牌并把余字变回字形卡";
         }
     }
 
@@ -533,7 +886,30 @@ public sealed partial class ForgeScreen : CanvasLayer
         if (_busy) return;
         if (_player == null) return;
 
-        if (!_compose)
+        if (_mode == Mode.Assist)
+        {
+            var plan = _assistPick;
+            if (plan == null) return;
+            _busy = true;
+            UpdateFooter();
+            try
+            {
+                var (ok, msg) = await ForgeOps.ExecutePlanAsync(_player, plan);
+                _statusLabel.Text = msg;
+                Log.Info(msg);
+                _assistPick = null;
+            }
+            catch (Exception e)
+            {
+                Log.Error("一键炼成异常：" + e);
+                _statusLabel.Text = "一键炼成失败，看 CharForge.log";
+            }
+            _busy = false;
+            RefreshAssist();
+            return;
+        }
+
+        if (_mode == Mode.Dismantle)
         {
             var pick = _dismantlePick;
             if (pick == null) return;

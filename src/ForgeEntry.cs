@@ -11,7 +11,7 @@ using MegaCrit.Sts2.Core.Runs;
 
 namespace CharForge;
 
-/// <summary>顶栏「炼字」按钮：不在战斗时才允许打开。做法同 PalSpire2 的顶栏入口。</summary>
+/// <summary>顶栏「炼字」按钮：战斗中也可打开（材料/产物走手牌）。做法同 PalSpire2 的顶栏入口。</summary>
 [HarmonyPatch(typeof(NTopBar), "_Ready")]
 internal static class ForgeTopBarEntry
 {
@@ -62,7 +62,7 @@ internal static class ForgeTopBarEntry
             Name = ButtonName,
             Text = "炼字",
             CustomMinimumSize = new Vector2(96f, 36f),
-            TooltipText = "打开炼字坊（仅战斗外可用）",
+            TooltipText = "打开炼字坊（战斗中用手牌，战斗外用牌组）",
             FocusMode = Control.FocusModeEnum.None,
         };
         button.AddThemeFontSizeOverride("font_size", 16);
@@ -91,11 +91,6 @@ internal static class ForgeTopBarEntry
         {
             try
             {
-                if (CombatManager.Instance != null && CombatManager.Instance.IsInProgress)
-                {
-                    ForgeToast.Show("战斗中不能炼字——打完这一场再打开");
-                    return;
-                }
                 ForgeScreen.Toggle(GetLocalPlayer());
             }
             catch (Exception e)
@@ -182,8 +177,6 @@ public sealed class CharForgeConsoleCmd : AbstractConsoleCmd
 
     public override CmdResult Process(Player? issuingPlayer, string[] args)
     {
-        if (CombatManager.Instance != null && CombatManager.Instance.IsInProgress)
-            return new CmdResult(false, "战斗中不能炼字");
         ForgeScreen.Toggle(issuingPlayer ?? ForgeTopBarEntry.GetLocalPlayer());
         return new CmdResult(true, "炼字坊已切换");
     }
