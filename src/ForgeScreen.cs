@@ -293,7 +293,9 @@ public sealed partial class ForgeScreen : CanvasLayer
         _searchEdit.Text = _searchText;
         _searchEdit.TextChanged += t =>
         {
-            _searchText = t ?? "";
+            var next = t ?? "";
+            if (next == _searchText) return;
+            _searchText = next;
             RefreshAssist();
         };
         searchRow.AddChild(_searchEdit);
@@ -390,7 +392,12 @@ public sealed partial class ForgeScreen : CanvasLayer
         }
 
         // 目标列表：每个目标取最佳路径；方案列表：全部（已按目标/代价排好）
-        _assistTargets = _assistPlans.Where(p => p.IsBest).ToList();
+        // 推荐排序：优先「需要拆解的牌少」的目标（只用字形卡就能拼的最省事），同代价按原顺序。
+        _assistTargets = _assistPlans.Where(p => p.IsBest)
+            .OrderBy(p => p.DismantleCost)
+            .ThenBy(p => p.MaterialCost)
+            .ThenBy(p => -p.Upgrade)
+            .ToList();
         if (_assistPick != null)
         {
             var prevSig = _assistPick.Signature;
@@ -484,8 +491,18 @@ public sealed partial class ForgeScreen : CanvasLayer
         var cards = ForgeOps.WorkingCards(_player);
         _locked.RemoveWhere(c => !cards.Contains(c));
 
-        // 材料行：普通牌（可拆）+ 字形卡（直接消耗）；每行带锁定开关
-        foreach (var card in cards)
+        // 当前选中方案用到的材料：拆解牌高亮为「将拆」，字形卡高亮为「将用」。
+        var usedDismantle = _assistPick?.ToDismantle ?? new List<CardModel>();
+        var usedGlyph = _assistPick?.Materials.Where(c => c is ScratchCard).ToList() ?? new List<CardModel>();
+        var usedAll = _assistPick?.Materials ?? new List<CardModel>();
+        var usedOther = new List<CardModel>();
+
+        // 先列「本方案会牺牲/消耗的牌」，再列其余材料，方便一眼比较代价。
+        var ordered = new List<CardModel>();
+        foreach (var c in usedAll) ordered.Add(c);
+        foreach (var c in cards) if (!usedAll.Contains(c)) ordered.Add(c);
+
+        foreach (var card in ordered)
         {
             var row = new HBoxContainer();
             row.AddThemeConstantOverride("separation", 8);
@@ -493,7 +510,13 @@ public sealed partial class ForgeScreen : CanvasLayer
             var isScratch = card is ScratchCard;
             string title = isScratch ? $"字形卡「{SafeTitle(card)}」" : SafeTitle(card);
             string meta = isScratch ? "直接消耗" : RowMeta(card);
-            var btn = MakeRowButton($"{title}   ·   {meta}", _assistPick != null && _assistPick.Materials.Contains(card), 15);
+
+            string tag = "";
+            if (usedDismantle.Contains(card)) tag = "【将拆】";
+            else if (usedGlyph.Contains(card)) tag = "【将用】";
+
+            bool active = usedAll.Contains(card);
+            var btn = MakeRowButton($"{tag}{title}   ·   {meta}", active, 15);
             btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
             var capturedCard = card;
             btn.Pressed += () =>
@@ -748,6 +771,14 @@ public sealed partial class ForgeScreen : CanvasLayer
         // 选中方案详情
         _rightHost.AddChild(MakeLabel("方案详情", 15, ColAccent, true));
         var plan = _assistPick;
+
+        // 当前方案总结：牺牲牌数量 / 余字 / 强化 / 是否仅用字形卡，便于直接比较。
+        var summary = $"本方案：拆 {plan.DismantleCost} 张牌，消耗 {plan.MaterialCost} 张材料，余字 {TextOf(plan.Leftover)}，产物 +{plan.Upgrade}" +
+                      (plan.DismantleCost == 0 ? "（只用已有字形卡，不拆牌）" : "");
+        var summaryLabel = MakeLabel(summary, 13, ColGold);
+        summaryLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        summaryLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _rightHost.AddChild(summaryLabel);
 
         var detail = new PanelContainer();
         detail.AddThemeStyleboxOverride("panel", Box(ColHintBg, ColBorder, 10, 1, 12, 10));
