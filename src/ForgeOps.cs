@@ -224,10 +224,17 @@ public static class ForgeOps
     }
 
     /// <summary>只创建字形卡模型（不加入任何牌堆），用于批量校验与失败回滚。</summary>
+    private static CardModel CreateInScope(Player player, CardModel canonical)
+    {
+        if (!InCombat) return player.RunState.CreateCard(canonical, player);
+        var combat = player.Creature.CombatState ?? throw new InvalidOperationException("战斗已切换，请重新选牌");
+        return combat.CreateCard(canonical, player);
+    }
+
     private static CardModel CreateScratch(Player player, string glyph)
     {
         var canonical = ModelDb.Card<ScratchCard>();
-        var created = player.RunState.CreateCard(canonical, player);
+        var created = CreateInScope(player, canonical);
         if (created is ScratchCard sc) sc.Glyph = glyph;
         return created;
     }
@@ -237,7 +244,8 @@ public static class ForgeOps
     {
         if (InCombat)
         {
-            await CardPileCmd.AddGeneratedCardToCombat(card, PileType.Hand, player);
+            var result = await CardPileCmd.AddGeneratedCardToCombat(card, PileType.Hand, player);
+            if (!result.success) throw new InvalidOperationException("战斗中生成失败：" + SafeTitleOf(card));
         }
         else
         {
@@ -249,7 +257,7 @@ public static class ForgeOps
 
     private static CardModel CreateTarget(Player player, CardModel canonical, int level)
     {
-        var created = player.RunState.CreateCard(canonical, player);
+        var created = CreateInScope(player, canonical);
         var max = Math.Max(0, created.MaxUpgradeLevel);
         var up = Math.Clamp(level, 0, max);
         for (var i = 0; i < up; i++) created.UpgradeInternal();
@@ -383,7 +391,7 @@ public static class ForgeOps
         if (card is ScratchCard) return (false, "字形卡不能再拆");
 
         if (!IsInWorkingPile(card, out var pileMsg))
-            return (false, "这张牌不在可操作区");
+            return (false, pileMsg);
         if (InCombat && CombatManager.Instance.IsEnding) return (false, "战斗即将结束");
 
         string title;

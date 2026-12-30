@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
+using Godot;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Models.Monsters;
@@ -64,19 +68,24 @@ public sealed class ForgeTests : CombatTestSuite
     }
 
     [Fact]
-    public async Task T05_拆解一张牌变两张字形卡并进牌组()
+    public async Task T05_拆解一张手牌变两张字形卡且不改变牌组()
     {
         var player = Player;
-        var card = player.Deck.Cards.FirstOrDefault(c => c.Title == "打击");
-        Assert.NotNull(card);
-        var before = player.Deck.Cards.Count;
+        var card = await EnsureStrikeInHand();
+        var deckBefore = player.Deck.Cards.ToArray();
+        var before = player.PlayerCombatState!.Hand.Cards.Count;
 
-        var (ok, msg) = await ForgeOps.DismantleAsync(player, card!);
+        var deckStrike = deckBefore.First(c => c.Title == "打击");
+        var (rejected, _) = await ForgeOps.DismantleAsync(player, deckStrike);
+        Assert.False(rejected);
+
+        var (ok, msg) = await ForgeOps.DismantleAsync(player, card);
         Assert.True(ok, msg);
 
-        Assert.False(player.Deck.Cards.Any(c => ReferenceEquals(c, card)), "被拆的牌还在牌组里");
-        Assert.Equal(before + 1, player.Deck.Cards.Count);
-        var glyphs = player.Deck.Cards.OfType<ScratchCard>().Select(s => s.Glyph).ToList();
+        Assert.DoesNotContain(player.PlayerCombatState!.Hand.Cards, c => ReferenceEquals(c, card));
+        Assert.Equal(deckBefore, player.Deck.Cards.ToArray());
+        Assert.Equal(before + 1, player.PlayerCombatState!.Hand.Cards.Count);
+        var glyphs = player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>().Select(s => s.Glyph).ToList();
         Assert.Contains("打", glyphs);
         Assert.Contains("击", glyphs);
     }
@@ -88,7 +97,7 @@ public sealed class ForgeTests : CombatTestSuite
         await ForgeOps.AddScratch(player, '破');
         await ForgeOps.AddScratch(player, '击');
 
-        var picked = player.Deck.Cards.OfType<ScratchCard>()
+        var picked = player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>()
             .Where(s => s.Glyph == "破" || s.Glyph == "击").ToList();
         Assert.Equal(2, picked.Count);
 
@@ -96,11 +105,11 @@ public sealed class ForgeTests : CombatTestSuite
         var cand = Lexicon.FindTargets(glyphs).FirstOrDefault(x => x.Entry.Title == "破击");
         Assert.NotNull(cand);
 
-        var before = player.Deck.Cards.Count;
+        var before = player.PlayerCombatState!.Hand.Cards.Count;
         var (ok, msg) = await ForgeOps.ComposeAsync(player, cand, picked);
         Assert.True(ok, msg);
-        Assert.Equal(before - 1, player.Deck.Cards.Count);
-        Assert.Contains(player.Deck.Cards, c => c.Title == "破击" && !(c is ScratchCard));
+        Assert.Equal(before - 1, player.PlayerCombatState!.Hand.Cards.Count);
+        Assert.Contains(player.PlayerCombatState!.Hand.Cards, c => c.Title == "破击" && !(c is ScratchCard));
     }
 
     [Fact]
@@ -137,7 +146,7 @@ public sealed class ForgeTests : CombatTestSuite
     public async Task T09_升级牌拆解会掉出加号字形卡()
     {
         var player = Player;
-        var card = player.Deck.Cards.First(c => c.Title == "打击");
+        var card = await EnsureStrikeInHand();
         card.UpgradeInternal();
         card.FinalizeUpgradeInternal();
         Assert.Equal(1, card.CurrentUpgradeLevel);
@@ -145,7 +154,7 @@ public sealed class ForgeTests : CombatTestSuite
         var (ok, msg) = await ForgeOps.DismantleAsync(player, card);
         Assert.True(ok, msg);
 
-        var glyphs = player.Deck.Cards.OfType<ScratchCard>().Select(s => s.Glyph).ToList();
+        var glyphs = player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>().Select(s => s.Glyph).ToList();
         Assert.Contains("打", glyphs);
         Assert.Contains("击", glyphs);
         Assert.Contains("+", glyphs);
@@ -159,7 +168,7 @@ public sealed class ForgeTests : CombatTestSuite
         await ForgeOps.AddScratch(player, '击');
         await ForgeOps.AddScratch(player, '+');
 
-        var picked = player.Deck.Cards.OfType<ScratchCard>()
+        var picked = player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>()
             .Where(s => s.Glyph == "破" || s.Glyph == "击" || s.Glyph == "+").ToList();
         Assert.Equal(3, picked.Count);
 
@@ -168,11 +177,11 @@ public sealed class ForgeTests : CombatTestSuite
 
         var (ok, msg) = await ForgeOps.ComposeAsync(player, cand, picked);
         Assert.True(ok, msg);
-        var made = player.Deck.Cards.FirstOrDefault(c => c.Title == "破击+");
+        var made = player.PlayerCombatState!.Hand.Cards.FirstOrDefault(c => c.Id.Equals(cand.Entry.Card.Id));
         Assert.NotNull(made);
         Assert.True(made!.IsUpgraded);
         Assert.Equal(1, made.CurrentUpgradeLevel);
-        Assert.False(player.Deck.Cards.OfType<ScratchCard>().Any(s => s.Glyph == "+"));
+        Assert.False(player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>().Any(s => s.Glyph == "+"));
     }
 
     [Fact]
@@ -184,14 +193,165 @@ public sealed class ForgeTests : CombatTestSuite
         await ForgeOps.AddScratch(player, '+');
         await ForgeOps.AddScratch(player, '+');
 
-        var picked = player.Deck.Cards.OfType<ScratchCard>()
+        var picked = player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>()
             .Where(s => s.Glyph == "破" || s.Glyph == "击" || s.Glyph == "+").ToList();
+        Assert.Equal(4, picked.Count);
         var cjk = picked.SelectMany(c => Lexicon.GlyphsOf(c.Title)).ToList();
         var cand = Lexicon.FindTargets(cjk).First(x => x.Entry.Title == "破击");
 
         var (ok, msg) = await ForgeOps.ComposeAsync(player, cand, picked);
         Assert.True(ok, msg);
-        Assert.Contains(player.Deck.Cards, c => c.Title == "破击+" && c.CurrentUpgradeLevel == 1);
-        Assert.Equal(1, player.Deck.Cards.OfType<ScratchCard>().Count(s => s.Glyph == "+"));
+        Assert.Contains(player.PlayerCombatState!.Hand.Cards, c => c.Id.Equals(cand.Entry.Card.Id) && c.CurrentUpgradeLevel == 1);
+        Assert.Equal(1, player.PlayerCombatState!.Hand.Cards.OfType<ScratchCard>().Count(s => s.Glyph == "+"));
+    }
+
+    [Fact]
+    public async Task T12_筛掉已选卡牌会禁用确认拆解()
+    {
+        await EnsureStrikeInHand();
+        Assert.False(ForgeScreen.IsOpen);
+        ForgeScreen.Toggle(Player);
+        Assert.True(ForgeScreen.IsOpen);
+        try
+        {
+            var screen = Assert.IsType<ForgeScreen>(typeof(ForgeScreen)
+                .GetField("_open", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null));
+            var list = Field<VBoxContainer>(screen, "_leftList");
+            var search = Field<LineEdit>(screen, "_dismantleSearch");
+            var confirm = Field<Button>(screen, "_actionButton");
+            Assert.True(confirm.Disabled);
+
+            var strike = list.GetChildren().OfType<Button>().First(b => b.Text.StartsWith("打击", StringComparison.Ordinal));
+            strike.EmitSignal(Button.SignalName.Pressed);
+            Assert.False(confirm.Disabled);
+
+            search.Text = "zz-no-such-card-zz";
+            search.EmitSignal(LineEdit.SignalName.TextChanged, search.Text);
+            Assert.Empty(list.GetChildren());
+            Assert.True(confirm.Disabled);
+        }
+        finally
+        {
+            ForgeScreen.Toggle(Player);
+        }
+    }
+
+    [Fact]
+    public void T13_新卡候选按重字数量判断恰缺一个且按ID排除()
+    {
+        var entry = Lexicon.Entries.First(e => e.Need.Values.Any(count => count > 1));
+        var repeated = entry.Need.First(pair => pair.Value > 1).Key;
+        var inventory = new Dictionary<char, int>(entry.Need);
+        var extra = new[] { '甲', '乙', '丙', '丁' }.First(glyph => !entry.Need.ContainsKey(glyph));
+        inventory[extra] = 2;
+        inventory['+'] = entry.Card.MaxUpgradeLevel + 1;
+        var owned = new HashSet<ModelId>();
+        bool IsTarget(NewCardSuggestion candidate) => candidate.Entry.Card.Id.Equals(entry.Card.Id);
+
+        var exact = Assert.Single(NewCardSuggestions.Find(inventory, owned).Where(IsTarget));
+        Assert.Null(exact.Missing);
+        Assert.Equal(entry.Glyphs + new string('+', exact.Upgrade), exact.Required);
+        Assert.Equal(2, exact.Leftover.Count(glyph => glyph == extra));
+        Assert.Equal(1, exact.Leftover.Count(glyph => glyph == '+'));
+        Assert.DoesNotContain(NewCardSuggestions.Find(inventory, owned, onlyMissingOne: true), IsTarget);
+
+        inventory[repeated]--;
+        Assert.DoesNotContain(NewCardSuggestions.Find(inventory, owned), IsTarget);
+        var near = Assert.Single(NewCardSuggestions.Find(inventory, owned, onlyMissingOne: true).Where(IsTarget));
+        Assert.Equal(repeated, near.Missing);
+        Assert.Equal(exact.Leftover, near.Leftover);
+        owned.Add(entry.Card.Id);
+        Assert.DoesNotContain(NewCardSuggestions.Find(inventory, owned, onlyMissingOne: true), IsTarget);
+        owned.Clear();
+        inventory[repeated]--;
+        Assert.DoesNotContain(NewCardSuggestions.Find(inventory, owned, onlyMissingOne: true), IsTarget);
+        inventory[repeated] += 2;
+        owned.Add(entry.Card.Id);
+        Assert.DoesNotContain(NewCardSuggestions.Find(inventory, owned), IsTarget);
+    }
+
+    [Fact]
+    public async Task T14_新卡预览按来源读取字形且不改变手牌或牌组()
+    {
+        await EnsureStrikeInHand();
+        await ForgeOps.AddScratch(Player, '破');
+        await ForgeOps.AddScratch(Player, '击');
+        var handBefore = ForgeOps.HandCards(Player).ToArray();
+        var deckBefore = ForgeOps.DeckCards(Player).ToArray();
+        var strikeId = deckBefore.First(c => c.Title == "打击").Id;
+        var target = Lexicon.Entries.First(e => e.Title == "破击" && e.Card.CanBeGeneratedInCombat);
+        Assert.DoesNotContain(deckBefore, card => card.Id.Equals(target.Card.Id));
+        Assert.DoesNotContain(NewCardSuggestions.ForPlayer(Player, useHand: false), s => s.Entry.Card.Id.Equals(target.Card.Id));
+        var handHints = NewCardSuggestions.ForPlayer(Player, useHand: true);
+        Assert.Contains(handHints, s => s.Entry.Card.Id.Equals(target.Card.Id));
+        Assert.DoesNotContain('打', NewCardSuggestions.CountGlyphs(handBefore).Keys);
+        await ForgeOps.AddScratch(Player, '打');
+        handBefore = ForgeOps.HandCards(Player).ToArray();
+        Assert.DoesNotContain(NewCardSuggestions.ForPlayer(Player, useHand: true), s => s.Entry.Card.Id.Equals(strikeId));
+
+        ForgeScreen.Toggle(Player);
+        try
+        {
+            var screen = Assert.IsType<ForgeScreen>(typeof(ForgeScreen)
+                .GetField("_open", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null));
+            var toggle = Field<Button>(screen, "_newCardsToggle");
+            toggle.ButtonPressed = true;
+            Assert.False(Field<Button>(screen, "_newCardsMissingFilter").ButtonPressed);
+            Assert.False(Field<Button>(screen, "_actionButton").Visible);
+            Assert.True(Field<Button>(screen, "_actionButton").Disabled);
+            Assert.Empty(Field<VBoxContainer>(screen, "_leftList").GetChildren());
+            var handSource = Field<Button>(screen, "_newCardsDeckSource");
+            Assert.False(handSource.ButtonPressed);
+            handSource.ButtonPressed = true;
+            var match = Field<VBoxContainer>(screen, "_leftList").GetChildren().OfType<Button>()
+                .First(b => b.Text.StartsWith("破击", StringComparison.Ordinal));
+            match.EmitSignal(Button.SignalName.Pressed);
+            Assert.Contains(Field<VBoxContainer>(screen, "_rightHost").GetChildren().OfType<Label>(),
+                label => label.Text == "所需字形：破击");
+            handSource.ButtonPressed = false;
+            Assert.Empty(Field<VBoxContainer>(screen, "_leftList").GetChildren());
+            Assert.Equal(handBefore, ForgeOps.HandCards(Player).ToArray());
+            Assert.Equal(deckBefore, ForgeOps.DeckCards(Player).ToArray());
+            toggle.ButtonPressed = false;
+            Assert.True(Field<Button>(screen, "_actionButton").Visible);
+        }
+        finally
+        {
+            ForgeScreen.Toggle(Player);
+        }
+    }
+
+    [Fact]
+    public void T15_拖动坐标限制在视口内()
+    {
+        var clamp = typeof(ForgeScreen).GetMethod("ClampPanelPosition", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var viewport = new Rect2(0, 0, 1000, 700);
+        var size = new Vector2(600, 400);
+        Vector2 Clamp(Vector2 desired, Vector2 panelSize) =>
+            Assert.IsType<Vector2>(clamp.Invoke(null, new object[] { desired, panelSize, viewport }));
+        Assert.Equal(new Vector2(400, 0), Clamp(new Vector2(900, -12), size));
+        Assert.Equal(new Vector2(0, 300), Clamp(new Vector2(-12, 900), size));
+        Assert.Equal(new Vector2(120, 45), Clamp(new Vector2(120, 45), size));
+        Assert.Equal(Vector2.Zero, Clamp(new Vector2(900, 900), new Vector2(1100, 800)));
+    }
+
+    private static T Field<T>(ForgeScreen screen, string fieldName) where T : GodotObject =>
+        Assert.IsType<T>(typeof(ForgeScreen).GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(screen));
+
+    private async Task<CardModel> EnsureStrikeInHand()
+    {
+        Assert.True(ForgeOps.InCombat);
+        var player = Player;
+        var hand = player.PlayerCombatState!.Hand;
+        var strike = hand.Cards.FirstOrDefault(c => c.Title == "打击");
+        if (strike != null) return strike;
+
+        var canonical = Lexicon.Entries.First(e => e.Title == "打击" && e.Card.CanBeGeneratedInCombat).Card;
+        var combat = player.Creature.CombatState ?? throw new InvalidOperationException("测试没有进入战斗");
+        strike = combat.CreateCard(canonical, player);
+        var added = await CardPileCmd.Add(strike, PileType.Hand, skipVisuals: true);
+        Assert.True(added.success);
+        Assert.Contains(hand.Cards, c => ReferenceEquals(c, strike));
+        return strike;
     }
 }
